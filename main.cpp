@@ -37,6 +37,7 @@ constexpr UINT WM_APP_STRESS_PROGRESS = WM_APP + 102;
 constexpr UINT WM_APP_STRESS_DONE     = WM_APP + 103;
 constexpr UINT WM_APP_AI_DONE         = WM_APP + 104;
 constexpr UINT TIMER_HIGHLIGHT        = 1;
+constexpr UINT TIMER_CONTEST          = 2;
 
 constexpr int IDC_EDITOR       = 1001;
 constexpr int IDC_INPUT        = 1002;
@@ -82,6 +83,10 @@ enum ButtonId {
     BTN_AI_GUIDE,
     BTN_AI_CONFIG,
     BTN_AI_SEND,
+    BTN_SAMPLE_1,
+    BTN_SAMPLE_2,
+    BTN_SAMPLE_3,
+    BTN_SAMPLE_CLEAR,
 };
 
 struct UiButton {
@@ -151,6 +156,18 @@ struct AppState {
     std::wstring codeFontName = L"Cascadia Mono";
     int cursorLine = 1;
     int cursorCol = 1;
+
+    // 多组样例槽位 (0=#1, 1=#2, 2=#3)
+    int sampleSlot = 0;
+
+    // 考场/限时刷题计时器 (0=关闭, 1=正计时, 2=30分钟倒计时, 3=CSP-S 4小时倒计时)
+    int timerMode = 0;
+    int timerSeconds = 0;
+
+    // 查找替换状态
+    HWND hFindDlg = nullptr;
+    std::wstring lastFindText;
+    std::wstring lastReplaceText;
 
     fs::path exeDir;
     fs::path workspaceDir;
@@ -547,23 +564,381 @@ static void refreshFileList() {
     });
 }
 
+static fs::path sampleInPath(const fs::path& file, int slot) {
+    fs::path dir = g.workspaceDir / L".oide-cases";
+    if (slot == 0) return dir / (file.filename().wstring() + L".in");
+    return dir / (file.filename().wstring() + L"." + std::to_wstring(slot + 1) + L".in");
+}
+
+static fs::path sampleAnsPath(const fs::path& file, int slot) {
+    fs::path dir = g.workspaceDir / L".oide-cases";
+    if (slot == 0) return dir / (file.filename().wstring() + L".ans");
+    return dir / (file.filename().wstring() + L"." + std::to_wstring(slot + 1) + L".ans");
+}
+
 static void saveCurrentSample() {
     if (g.currentFile.empty()) return;
-    fs::path dir = g.workspaceDir / L".oide-cases";
     std::string inp = wideToUtf8(getWindowTextWStr(g.hInput));
     std::string exp = wideToUtf8(getWindowTextWStr(g.hExpected));
-    writeFileUtf8(dir / (g.currentFile.filename().wstring() + L".in"), inp);
-    writeFileUtf8(dir / (g.currentFile.filename().wstring() + L".ans"), exp);
+    writeFileUtf8(sampleInPath(g.currentFile, g.sampleSlot), inp);
+    writeFileUtf8(sampleAnsPath(g.currentFile, g.sampleSlot), exp);
 }
 
 static void loadSampleForFile(const fs::path& file) {
-    fs::path dir = g.workspaceDir / L".oide-cases";
-    std::string inp = readFileUtf8(dir / (file.filename().wstring() + L".in"));
-    std::string exp = readFileUtf8(dir / (file.filename().wstring() + L".ans"));
+    std::string inp = readFileUtf8(sampleInPath(file, g.sampleSlot));
+    std::string exp = readFileUtf8(sampleAnsPath(file, g.sampleSlot));
     SetWindowTextW(g.hInput, utf8ToWide(inp).c_str());
     SetWindowTextW(g.hExpected, utf8ToWide(exp).c_str());
     SetWindowTextW(g.hActual, L"");
     g.verdictStatus = L"IDLE";
+}
+
+static void switchSampleSlot(int nextSlot) {
+    if (nextSlot < 0 || nextSlot > 2 || nextSlot == g.sampleSlot) return;
+    saveCurrentSample();
+    g.sampleSlot = nextSlot;
+    if (!g.currentFile.empty()) loadSampleForFile(g.currentFile);
+    layoutAll();
+}
+
+static void clearCurrentSample() {
+    SetWindowTextW(g.hInput, L"");
+    SetWindowTextW(g.hExpected, L"");
+    SetWindowTextW(g.hActual, L"");
+    g.verdictStatus = L"IDLE";
+    saveCurrentSample();
+    InvalidateRect(g.hwnd, &g.rcRightPanel, FALSE);
+}
+
+// ===================== 考场/限时做题计时器 =====================
+static std::wstring formatTimerClock(int sec) {
+    if (sec < 0) sec = 0;
+    int h = sec / 3600;
+    int m = (sec % 3600) / 60;
+    int s = sec % 60;
+    wchar_t buf[32];
+    std::swprintf(buf, 32, L"%02d:%02d:%02d", h, m, s);
+    return buf;
+}
+
+static void cycleContestTimer() {
+    g.timerMode = (g.timerMode + 1) % 4;
+    if (g.timerMode == 0) {
+        KillTimer(g.hwnd, TIMER_CONTEST);
+        g.timerSeconds = 0;
+        g.statusText = L"计时器已关闭";
+    } else if (g.timerMode == 1) {
+        g.timerSeconds = 0;
+        SetTimer(g.hwnd, TIMER_CONTEST, 1000, nullptr);
+        g.statusText = L"已开启正计时 (Ctrl+Shift+T 切换模式)";
+    } else if (g.timerMode == 2) {
+        g.timerSeconds = 30 * 60;
+        SetTimer(g.hwnd, TIMER_CONTEST, 1000, nullptr);
+        g.statusText = L"已开启 30 分钟单题限时倒计时";
+    } else {
+        g.timerSeconds = 4 * 3600;
+        SetTimer(g.hwnd, TIMER_CONTEST, 1000, nullptr);
+        g.statusText = L"已开启 CSP-S 4 小时模拟考倒计时";
+    }
+    InvalidateRect(g.hwnd, &g.rcStatusBar, FALSE);
+    InvalidateRect(g.hwnd, &g.rcRightPanel, FALSE);
+}
+
+// ===================== C++ 智能自动缩进排版 (Ctrl+Shift+F) =====================
+static void formatCppCode() {
+    if (!g.hEditor) return;
+    std::string raw = getRichEditUtf8(g.hEditor);
+    if (raw.empty()) return;
+
+    std::istringstream iss(raw);
+    std::string line;
+    std::ostringstream out;
+    int indent = 0;
+    bool inBlockComment = false;
+    bool first = true;
+
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        // 去掉行首尾空白
+        size_t s = line.find_first_not_of(" \t");
+        if (s == std::string::npos) {
+            if (!first) out << "\r\n";
+            first = false;
+            continue;
+        }
+        size_t e = line.find_last_not_of(" \t");
+        std::string trimmed = line.substr(s, e - s + 1);
+
+        bool isPreproc = (!inBlockComment && trimmed[0] == '#');
+        int leadingClose = 0;
+        if (!inBlockComment && !isPreproc) {
+            for (char ch : trimmed) {
+                if (ch == '}') leadingClose++;
+                else break;
+            }
+        }
+        bool isLabel = (!inBlockComment && (
+            trimmed.rfind("case ", 0) == 0 ||
+            trimmed.rfind("default:", 0) == 0 ||
+            trimmed == "public:" || trimmed == "private:" || trimmed == "protected:"
+        ));
+
+        int lineIndent = isPreproc ? 0 : std::max(0, indent - leadingClose - (isLabel ? 1 : 0));
+        if (!first) out << "\r\n";
+        first = false;
+        for (int k = 0; k < lineIndent; ++k) out << "    ";
+        out << trimmed;
+
+        // 统计本行有效花括号变化（忽略注释与字符串）
+        int netBrace = 0;
+        bool inStr = false, inChr = false;
+        for (size_t i = 0; i < trimmed.size(); ++i) {
+            char c = trimmed[i];
+            if (inBlockComment) {
+                if (c == '*' && i + 1 < trimmed.size() && trimmed[i + 1] == '/') { inBlockComment = false; ++i; }
+                continue;
+            }
+            if (inStr) {
+                if (c == '\\' && i + 1 < trimmed.size()) { ++i; continue; }
+                if (c == '"') inStr = false;
+                continue;
+            }
+            if (inChr) {
+                if (c == '\\' && i + 1 < trimmed.size()) { ++i; continue; }
+                if (c == '\'') inChr = false;
+                continue;
+            }
+            if (c == '/' && i + 1 < trimmed.size() && trimmed[i + 1] == '/') break;
+            if (c == '/' && i + 1 < trimmed.size() && trimmed[i + 1] == '*') { inBlockComment = true; ++i; continue; }
+            if (c == '"') { inStr = true; continue; }
+            if (c == '\'') { inChr = true; continue; }
+            if (c == '{') netBrace++;
+            else if (c == '}') netBrace--;
+        }
+        if (!isPreproc) indent = std::max(0, indent + netBrace);
+    }
+
+    std::wstring formatted = utf8ToWide(out.str());
+    g.highlighting = true;
+    SetWindowTextW(g.hEditor, formatted.c_str());
+    {
+        PARAFORMAT2 pf{};
+        pf.cbSize = sizeof(pf);
+        pf.dwMask = PFM_LINESPACING;
+        pf.bLineSpacingRule = 5;
+        pf.dyLineSpacing = 27;
+        CHARRANGE all{0, -1};
+        SendMessageW(g.hEditor, EM_EXSETSEL, 0, (LPARAM)&all);
+        SendMessageW(g.hEditor, EM_SETPARAFORMAT, 0, (LPARAM)&pf);
+        CHARRANGE home{0, 0};
+        SendMessageW(g.hEditor, EM_EXSETSEL, 0, (LPARAM)&home);
+    }
+    g.highlighting = false;
+    g.dirty = true;
+    recordUndoSnapshot(true);
+    applyCppSyntaxHighlight();
+    updateCursorStatus();
+    g.statusText = L"已完成 C++ 代码自动缩进排版 (Ctrl+Z 可撤销)";
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+// ===================== 原生查找与替换 (Ctrl+F / Ctrl+H / F3) =====================
+static bool findNextInEditor(const std::wstring& query) {
+    if (!g.hEditor || query.empty()) return false;
+    g.lastFindText = query;
+    CHARRANGE cr{};
+    SendMessageW(g.hEditor, EM_EXGETSEL, 0, (LPARAM)&cr);
+
+    FINDTEXTEXW ft{};
+    ft.chrg.cpMin = cr.cpMax;
+    ft.chrg.cpMax = -1;
+    ft.lpstrText = query.c_str();
+    LRESULT pos = SendMessageW(g.hEditor, EM_FINDTEXTEXW, FR_DOWN, (LPARAM)&ft);
+    if (pos == -1) {
+        // 回到顶部循环查找
+        ft.chrg.cpMin = 0;
+        ft.chrg.cpMax = cr.cpMax;
+        pos = SendMessageW(g.hEditor, EM_FINDTEXTEXW, FR_DOWN, (LPARAM)&ft);
+    }
+    if (pos != -1) {
+        SendMessageW(g.hEditor, EM_EXSETSEL, 0, (LPARAM)&ft.chrgText);
+        SendMessageW(g.hEditor, EM_SCROLLCARET, 0, 0);
+        updateCursorStatus();
+        return true;
+    }
+    g.statusText = L"未找到 \"" + query + L"\"";
+    InvalidateRect(g.hwnd, &g.rcRightPanel, FALSE);
+    return false;
+}
+
+static void replaceAllInEditor(const std::wstring& findStr, const std::wstring& repStr) {
+    if (!g.hEditor || findStr.empty()) return;
+    g.lastFindText = findStr;
+    g.lastReplaceText = repStr;
+    std::wstring text = getWindowTextWStr(g.hEditor);
+    std::wstring out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    int count = 0;
+    while (true) {
+        size_t hit = text.find(findStr, pos);
+        if (hit == std::wstring::npos) {
+            out.append(text, pos, std::wstring::npos);
+            break;
+        }
+        out.append(text, pos, hit - pos);
+        out.append(repStr);
+        pos = hit + findStr.size();
+        count++;
+    }
+    if (count == 0) {
+        g.statusText = L"未找到可替换的内容";
+        InvalidateRect(g.hwnd, &g.rcRightPanel, FALSE);
+        return;
+    }
+    g.highlighting = true;
+    SetWindowTextW(g.hEditor, out.c_str());
+    {
+        PARAFORMAT2 pf{};
+        pf.cbSize = sizeof(pf);
+        pf.dwMask = PFM_LINESPACING;
+        pf.bLineSpacingRule = 5;
+        pf.dyLineSpacing = 27;
+        CHARRANGE all{0, -1};
+        SendMessageW(g.hEditor, EM_EXSETSEL, 0, (LPARAM)&all);
+        SendMessageW(g.hEditor, EM_SETPARAFORMAT, 0, (LPARAM)&pf);
+        CHARRANGE home{0, 0};
+        SendMessageW(g.hEditor, EM_EXSETSEL, 0, (LPARAM)&home);
+    }
+    g.highlighting = false;
+    g.dirty = true;
+    recordUndoSnapshot(true);
+    applyCppSyntaxHighlight();
+    g.statusText = L"已全部替换 " + std::to_wstring(count) + L" 处 (Ctrl+Z 可撤销)";
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+static LRESULT CALLBACK FindDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            applyDwmTheme(hwnd, g.theme->isDark);
+            HINSTANCE hInst = GetModuleHandleW(nullptr);
+            auto mkLbl = [&](const wchar_t* txt, int y) {
+                HWND h = CreateWindowExW(0, L"STATIC", txt, WS_CHILD | WS_VISIBLE, S(14), y, S(64), S(24), hwnd, nullptr, hInst, nullptr);
+                SendMessageW(h, WM_SETFONT, (WPARAM)g.hUiFont, TRUE);
+            };
+            mkLbl(L"查找：", S(16));
+            mkLbl(L"替换为：", S(50));
+
+            HWND hFind = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", g.lastFindText.c_str(),
+                                         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, S(80), S(14), S(268), S(26), hwnd, (HMENU)301, hInst, nullptr);
+            HWND hRep = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", g.lastReplaceText.c_str(),
+                                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, S(80), S(48), S(268), S(26), hwnd, (HMENU)302, hInst, nullptr);
+            SendMessageW(hFind, WM_SETFONT, (WPARAM)g.hSmallCodeFont, TRUE);
+            SendMessageW(hRep, WM_SETFONT, (WPARAM)g.hSmallCodeFont, TRUE);
+
+            auto mkBtn = [&](const wchar_t* txt, int x, int w, int id, bool def = false) {
+                HWND h = CreateWindowExW(0, L"BUTTON", txt, WS_CHILD | WS_VISIBLE | (def ? BS_DEFPUSHBUTTON : 0),
+                                         x, S(88), w, S(28), hwnd, (HMENU)(INT_PTR)id, hInst, nullptr);
+                SendMessageW(h, WM_SETFONT, (WPARAM)g.hUiFont, TRUE);
+            };
+            mkBtn(L"查找下一个", S(80), S(88), 311, true);
+            mkBtn(L"替换", S(174), S(62), 312);
+            mkBtn(L"全部替换", S(242), S(78), 313);
+            SetFocus(hFind);
+            SendMessageW(hFind, EM_SETSEL, 0, -1);
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORDLG: {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, g.theme->text);
+            SetBkColor(hdc, g.theme->panel);
+            return (LRESULT)g.hBrushPanel;
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, g.theme->text);
+            SetBkColor(hdc, g.theme->surface);
+            return (LRESULT)g.hBrushSurface;
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            std::wstring f = getWindowTextWStr(GetDlgItem(hwnd, 301));
+            std::wstring r = getWindowTextWStr(GetDlgItem(hwnd, 302));
+            if (id == 311) {
+                findNextInEditor(f);
+                return 0;
+            }
+            if (id == 312) {
+                CHARRANGE cr{};
+                SendMessageW(g.hEditor, EM_EXGETSEL, 0, (LPARAM)&cr);
+                if (cr.cpMax > cr.cpMin) {
+                    SendMessageW(g.hEditor, EM_REPLACESEL, TRUE, (LPARAM)r.c_str());
+                    recordUndoSnapshot(true);
+                    applyCppSyntaxHighlight();
+                }
+                findNextInEditor(f);
+                return 0;
+            }
+            if (id == 313) {
+                replaceAllInEditor(f, r);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            g.hFindDlg = nullptr;
+            SetFocus(g.hEditor);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void showFindReplaceDialog(bool focusReplace) {
+    // 如果编辑器当前选中了短文本，自动带入查找框
+    CHARRANGE cr{};
+    SendMessageW(g.hEditor, EM_EXGETSEL, 0, (LPARAM)&cr);
+    if (cr.cpMax > cr.cpMin && (cr.cpMax - cr.cpMin) <= 64) {
+        std::wstring sel(cr.cpMax - cr.cpMin + 1, L'\0');
+        SendMessageW(g.hEditor, EM_GETSELTEXT, 0, (LPARAM)&sel[0]);
+        sel.resize(wcslen(sel.c_str()));
+        if (sel.find(L'\r') == std::wstring::npos && sel.find(L'\n') == std::wstring::npos) {
+            g.lastFindText = sel;
+        }
+    }
+
+    if (g.hFindDlg && IsWindow(g.hFindDlg)) {
+        SetWindowTextW(GetDlgItem(g.hFindDlg, 301), g.lastFindText.c_str());
+        ShowWindow(g.hFindDlg, SW_SHOW);
+        SetForegroundWindow(g.hFindDlg);
+        HWND target = GetDlgItem(g.hFindDlg, focusReplace ? 302 : 301);
+        SetFocus(target);
+        SendMessageW(target, EM_SETSEL, 0, -1);
+        return;
+    }
+
+    static bool reg = false;
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    if (!reg) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = FindDlgProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = L"OIDE_FindReplaceDlg";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.hBrushPanel;
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+    RECT pr{};
+    GetWindowRect(g.hwnd, &pr);
+    int w = S(374), h = S(162);
+    g.hFindDlg = CreateWindowExW(WS_EX_TOOLWINDOW, L"OIDE_FindReplaceDlg", L"查找与替换 (Ctrl+F / Ctrl+H)",
+                                 WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                                 pr.right - w - S(40), pr.top + S(70), w, h, g.hwnd, nullptr, hInst, nullptr);
+    if (focusReplace) SetFocus(GetDlgItem(g.hFindDlg, 302));
 }
 
 static void saveCurrentFile() {
@@ -1545,13 +1920,23 @@ static void layoutAll() {
             ShowWindow(g.hExpected, SW_SHOW);
             ShowWindow(g.hActual, SW_SHOW);
 
+            // 3 组样例槽位切换条 + 一键清空
+            int slotH = S(24);
+            int sw = S(66);
+            g.buttons.push_back({ BTN_SAMPLE_1, { px, py, px + sw, py + slotH }, L"样例 #1", false, g.sampleSlot == 0 });
+            g.buttons.push_back({ BTN_SAMPLE_2, { px + sw + S(6), py, px + sw * 2 + S(6), py + slotH }, L"样例 #2", false, g.sampleSlot == 1 });
+            g.buttons.push_back({ BTN_SAMPLE_3, { px + sw * 2 + S(12), py, px + sw * 3 + S(12), py + slotH }, L"样例 #3", false, g.sampleSlot == 2 });
+            g.buttons.push_back({ BTN_SAMPLE_CLEAR, { px + pw - S(52), py, px + pw, py + slotH }, L"清空", false, false });
+            py += slotH + S(8);
+            availH -= (slotH + S(8));
+
             int labelH = S(20);
             int gap = S(10);
-            int boxH = std::max(S(50), (availH - labelH * 3 - gap * 2) / 3);
+            int boxH = std::max(S(46), (availH - labelH * 3 - gap * 2) / 3);
 
             MoveWindow(g.hInput, px, py + labelH, pw, boxH, TRUE);
             MoveWindow(g.hExpected, px, py + labelH + boxH + gap + labelH, pw, boxH, TRUE);
-            MoveWindow(g.hActual, px, py + (labelH + boxH + gap) * 2 + labelH, pw, std::max(S(50), availH - (labelH + boxH + gap) * 2 - labelH), TRUE);
+            MoveWindow(g.hActual, px, py + (labelH + boxH + gap) * 2 + labelH, pw, std::max(S(46), availH - (labelH + boxH + gap) * 2 - labelH), TRUE);
         } else if (g.rightTab == 1) {
             ShowWindow(g.hInput, SW_HIDE);
             ShowWindow(g.hExpected, SW_HIDE);
@@ -1820,8 +2205,10 @@ static void paintMainWindow(HWND hwnd) {
             SelectObject(memDC, g.hUiFont);
             SetTextColor(memDC, g.theme->muted);
             std::wstring leftInfo = g.compiler.version + L"   |   " + PRESETS[g.presetIdx].flags;
+            if (g.timerMode == 1) leftInfo += L"   |   ⏱ " + formatTimerClock(g.timerSeconds);
+            else if (g.timerMode == 2 || g.timerMode == 3) leftInfo += L"   |   ⏱ 剩余 " + formatTimerClock(g.timerSeconds);
             if (g.hasFreopen) leftInfo += L"   |   ⚠ 含 freopen";
-            SetTextColor(memDC, g.hasFreopen ? g.theme->warnFg : g.theme->muted);
+            SetTextColor(memDC, g.hasFreopen ? g.theme->warnFg : (g.timerMode > 0 ? g.theme->accent : g.theme->muted));
             RECT lrc = { S(26), g.rcStatusBar.top, W - S(360), g.rcStatusBar.bottom };
             DrawTextW(memDC, leftInfo.c_str(), -1, &lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SetTextColor(memDC, g.theme->muted);
@@ -2019,6 +2406,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 KillTimer(hwnd, TIMER_HIGHLIGHT);
                 applyCppSyntaxHighlight();
                 checkFreopenWarning();
+            } else if (wParam == TIMER_CONTEST) {
+                if (g.timerMode == 1) {
+                    g.timerSeconds++;
+                } else if (g.timerMode == 2 || g.timerMode == 3) {
+                    if (g.timerSeconds > 0) g.timerSeconds--;
+                    if (g.timerSeconds == 0) {
+                        KillTimer(hwnd, TIMER_CONTEST);
+                        g.statusText = L"⏱ 倒计时结束！";
+                        MessageBeep(MB_ICONINFORMATION);
+                    }
+                }
+                InvalidateRect(hwnd, &g.rcStatusBar, FALSE);
             }
             return 0;
 
@@ -2108,6 +2507,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             break;
                         case BTN_AI_SEND:
                             triggerAiRequest(2);
+                            break;
+                        case BTN_SAMPLE_1:
+                            switchSampleSlot(0);
+                            break;
+                        case BTN_SAMPLE_2:
+                            switchSampleSlot(1);
+                            break;
+                        case BTN_SAMPLE_3:
+                            switchSampleSlot(2);
+                            break;
+                        case BTN_SAMPLE_CLEAR:
+                            clearCurrentSample();
                             break;
                         default: break;
                     }
@@ -2283,20 +2694,36 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0)) {
+        // 查找替换弹窗内按 Enter/Esc 响应
+        if (g.hFindDlg && IsWindow(g.hFindDlg) && (msg.hwnd == g.hFindDlg || IsChild(g.hFindDlg, msg.hwnd))) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+                SendMessageW(g.hFindDlg, WM_CLOSE, 0, 0);
+                continue;
+            }
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+                SendMessageW(g.hFindDlg, WM_COMMAND, 311, 0);
+                continue;
+            }
+        }
         // 全局 Dev-C++ 肌肉记忆快捷键拦截
         if (msg.message == WM_KEYDOWN) {
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (msg.wParam == VK_F3 && !g.lastFindText.empty()) { findNextInEditor(g.lastFindText); continue; }
             if (msg.wParam == VK_F9) { triggerAction(0); continue; }
             if (msg.wParam == VK_F10) { triggerAction(2); continue; }
             if (msg.wParam == VK_F11) { triggerAction(1); continue; }
+            if (ctrl && shift && msg.wParam == 'F') { formatCppCode(); continue; }
+            if (ctrl && shift && msg.wParam == 'T') { cycleContestTimer(); continue; }
+            if (ctrl && !shift && msg.wParam == 'F') { showFindReplaceDialog(false); continue; }
+            if (ctrl && !shift && msg.wParam == 'H') { showFindReplaceDialog(true); continue; }
             if (ctrl && msg.wParam == 'S') { saveCurrentFile(); continue; }
             if (ctrl && msg.wParam == 'N') { createNewCppFile(); continue; }
             if (ctrl && msg.wParam == 'O') { openFileDialog(); continue; }
             if (ctrl && msg.wParam == 'B') { g.showLeft = !g.showLeft; layoutAll(); continue; }
-            if (ctrl && msg.wParam == 'T') { showSnippetMenu(); continue; }
+            if (ctrl && !shift && msg.wParam == 'T') { showSnippetMenu(); continue; }
             if (ctrl && msg.wParam == VK_OEM_2 && GetFocus() == g.hEditor) { toggleCommentSelection(); continue; }
             if (ctrl && msg.wParam == 'Z' && GetFocus() == g.hEditor) {
-                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                 if (shift) performRedo(); else performUndo();
                 continue;
             }
