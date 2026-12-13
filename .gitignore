@@ -1,0 +1,29 @@
+# 编译产物与可执行文件（请通过 GitHub Releases 发布）
+*.exe
+*.o
+*.obj
+*.res
+*.dll
+*.a
+*.lib
+*.pdb
+
+# 安装包临时目录与压缩载荷
+installer_stage/
+installer/payload.tar.gz
+installer/setup_stub.exe
+
+# 本地运行产生的工作区与编译缓存
+workspace/
+workspace/.oide-build/
+workspace/.oide-cases/
+
+# 敏感配置（含个人 AI API Key，切勿上传！）
+.oide-ai.cfg
+*.cfg
+
+# 编辑器与系统临时文件
+.vscode/
+.vs/
+Thumbs.db
+Desktop.ini
