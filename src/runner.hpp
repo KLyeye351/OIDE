@@ -265,7 +265,7 @@ inline const CompilePreset PRESETS[] = {
     { L"NOI C++14 (-O2)", L"-std=c++14 -O2" },
     { L"C++17 (-O2 -Wall)", L"-std=c++17 -O2 -Wall -Wextra" },
     { L"C++20 (-O2)", L"-std=c++20 -O2 -Wall" },
-    { L"Debug (-g -Wall)", L"-std=c++14 -g -Wall" },
+    { L"Debug (-g -O0 -DLOCAL)", L"-std=c++14 -g -O0 -Wall -Wextra -DLOCAL" },
 };
 inline constexpr int PRESET_COUNT = 4;
 
@@ -273,11 +273,36 @@ struct RunVerdict {
     bool compiled = false;
     int compileMs = 0;
     int runMs = 0;
+    int firstErrorLine = -1;
+    std::wstring firstErrorMsg;
     std::wstring status;   // L"AC", L"WA", L"TLE", L"RE", L"OK", L"CE"
     std::wstring actual;
     std::wstring compileLog;
     fs::path exePath;
 };
+
+inline void parseFirstGccErrorLine(const std::string& stderrStr, const std::string& fileName, int& outLine, std::wstring& outMsg) {
+    outLine = -1;
+    outMsg.clear();
+    std::istringstream iss(stderrStr);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t pos = line.find(fileName + ":");
+        if (pos == std::string::npos) continue;
+        size_t p1 = pos + fileName.size() + 1;
+        size_t p2 = line.find(':', p1);
+        if (p2 == std::string::npos) continue;
+        int ln = std::atoi(line.substr(p1, p2 - p1).c_str());
+        if (ln <= 0) continue;
+        if (line.find("error:") != std::string::npos || line.find("fatal error:") != std::string::npos) {
+            outLine = ln;
+            size_t ep = line.find("error:");
+            outMsg = utf8ToWide(ep != std::string::npos ? line.substr(ep) : line);
+            return;
+        }
+    }
+}
 
 inline RunVerdict compileAndOptionallyRun(
     const CompilerInfo& comp,
@@ -324,6 +349,7 @@ inline RunVerdict compileAndOptionallyRun(
 
     if (!v.compiled) {
         v.status = L"CE";
+        parseFirstGccErrorLine(cr.stderrStr, wideToUtf8(srcPath.filename().wstring()), v.firstErrorLine, v.firstErrorMsg);
         return v;
     }
 

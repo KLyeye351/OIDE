@@ -29,6 +29,7 @@
 #include "theme.hpp"
 #include "runner.hpp"
 #include "ai_client.hpp"
+#include "debugger.hpp"
 
 namespace fs = std::filesystem;
 
@@ -51,6 +52,9 @@ constexpr int IDC_STRESS_GEN   = 1008;
 constexpr int IDC_STRESS_LOG   = 1009;
 constexpr int IDC_AI_OUTPUT    = 1010;
 constexpr int IDC_AI_PROMPT    = 1011;
+constexpr int IDC_DBG_WATCH    = 1012;
+constexpr int IDC_DBG_VARS     = 1013;
+constexpr int IDC_DBG_STACK    = 1014;
 
 constexpr int IDM_FILE_OPEN      = 2001;
 constexpr int IDM_FILE_RENAME    = 2002;
@@ -71,12 +75,14 @@ enum ButtonId {
     BTN_PRESET,
     BTN_COMPILE,
     BTN_CONSOLE,
+    BTN_DEBUG,
     BTN_RUN,
     BTN_THEME,
     BTN_ZEN,
     BTN_RIGHT,
     BTN_RTAB_CASES,
     BTN_RTAB_LOG,
+    BTN_RTAB_DEBUG,
     BTN_RTAB_STRESS,
     BTN_RTAB_AI,
     BTN_STRESS_TOGGLE,
@@ -88,6 +94,13 @@ enum ButtonId {
     BTN_SAMPLE_2,
     BTN_SAMPLE_3,
     BTN_SAMPLE_CLEAR,
+    BTN_DBG_START,
+    BTN_DBG_NEXT,
+    BTN_DBG_STEP,
+    BTN_DBG_OUT,
+    BTN_DBG_STOP,
+    BTN_DBG_ADD_WATCH,
+    BTN_DBG_CLR_WATCH,
 };
 
 struct UiButton {
@@ -127,6 +140,9 @@ struct AppState {
     HWND hStressLog = nullptr;
     HWND hAiOutput = nullptr;
     HWND hAiPrompt = nullptr;
+    HWND hDbgWatch = nullptr;
+    HWND hDbgVars = nullptr;
+    HWND hDbgStack = nullptr;
     WNDPROC origEditorProc = nullptr;
 
     int dpi = 96;
@@ -142,7 +158,7 @@ struct AppState {
     bool showLeft = true;
     bool showRight = true;
     bool zenMode = false;
-    int rightTab = 0; // 0 = 样例评测, 1 = 编译日志, 2 = 自动对拍, 3 = AI助手
+    int rightTab = 0; // 0 = 样例, 1 = 日志, 2 = 调试, 3 = 对拍, 4 = AI
     bool busy = false;
     bool stressRunning = false;
     std::atomic<bool> stressCancel{false};
@@ -151,6 +167,16 @@ struct AppState {
     bool hasFreopen = false;
     bool dirty = false;
     bool highlighting = false;
+
+    // 原生 GDB 调试器状态
+    fs::path gdbPath;
+    GdbSession gdb;
+    std::set<int> breakpoints;
+    std::vector<std::string> watchExprs;
+    int debugCurrentLine = -1;
+    int errorLine = -1;
+    bool debugCrashed = false;
+    std::wstring debugStatus = L"点击行号槽设断点，按 F5 自动以当前样例启动 GDB 调试";
 
     int presetIdx = 0;
     int fontPt = 115; // 11.5pt (unit: 0.1pt, 10pt=100)
@@ -194,13 +220,13 @@ struct AppState {
     bool animActive = false;
     bool animPanelsInited = false;
     float animLeftW = 204.0f;
-    float animRightW = 348.0f;
+    float animRightW = 368.0f;
     float animFilePillY = -1.0f;
     float animRTabX = -1.0f;
     float animRTabW = 0.0f;
     float animSlotX = -1.0f;
     float animSlotW = 0.0f;
-    float btnHoverT[32]{};
+    float btnHoverT[48]{};
     float shimmerPhase = 0.0f;
     float verdictPulse = 0.0f;
 
@@ -246,7 +272,7 @@ static bool stepAnimations() {
     };
 
     float targetLeft = g.showLeft ? (float)S(204) : 0.0f;
-    float targetRight = g.showRight ? (float)S(348) : 0.0f;
+    float targetRight = g.showRight ? (float)S(368) : 0.0f;
     if (!g.animPanelsInited) {
         g.animLeftW = targetLeft;
         g.animRightW = targetRight;
@@ -256,7 +282,7 @@ static bool stepAnimations() {
         if (easeTo(g.animRightW, targetRight, 0.28f, 0.8f)) panelMoved = true;
     }
 
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 48; ++i) {
         float tgt = ((int)g.hoverBtn == i) ? 1.0f : 0.0f;
         easeTo(g.btnHoverT[i], tgt, 0.28f, 0.02f);
     }
@@ -274,8 +300,9 @@ static bool stepAnimations() {
     for (const auto& b : g.buttons) {
         if ((b.id == BTN_RTAB_CASES && g.rightTab == 0) ||
             (b.id == BTN_RTAB_LOG && g.rightTab == 1) ||
-            (b.id == BTN_RTAB_STRESS && g.rightTab == 2) ||
-            (b.id == BTN_RTAB_AI && g.rightTab == 3)) {
+            (b.id == BTN_RTAB_DEBUG && g.rightTab == 2) ||
+            (b.id == BTN_RTAB_STRESS && g.rightTab == 3) ||
+            (b.id == BTN_RTAB_AI && g.rightTab == 4)) {
             float tx = (float)b.rc.left;
             float tw = (float)(b.rc.right - b.rc.left);
             if (g.animRTabX < 0.0f) { g.animRTabX = tx; g.animRTabW = tw; }
@@ -644,7 +671,7 @@ static void recreateResources() {
         SendMessageW(g.hEditor, EM_SETPARAFORMAT, 0, (LPARAM)&pf);
     }
 
-    HWND edits[] = { g.hInput, g.hExpected, g.hActual, g.hLog, g.hStressStd, g.hStressBrute, g.hStressGen, g.hStressLog };
+    HWND edits[] = { g.hInput, g.hExpected, g.hActual, g.hLog, g.hStressStd, g.hStressBrute, g.hStressGen, g.hStressLog, g.hDbgWatch, g.hDbgVars, g.hDbgStack };
     for (HWND h : edits) {
         if (h) SendMessageW(h, WM_SETFONT, (WPARAM)g.hSmallCodeFont, TRUE);
     }
@@ -1068,6 +1095,11 @@ static void saveCurrentFile() {
 }
 
 static void openFile(const fs::path& path) {
+    if (g.gdb.isRunning()) g.gdb.stop();
+    g.breakpoints.clear();
+    g.debugCurrentLine = -1;
+    g.errorLine = -1;
+    g.debugCrashed = false;
     if (!g.currentFile.empty() && g.dirty) {
         saveCurrentFile();
     }
@@ -1837,7 +1869,7 @@ static DWORD WINAPI asyncAiThread(LPVOID param) {
 // mode: 0 = 查错分析, 1 = 题目思路指导, 2 = 自由提问
 static void triggerAiRequest(int mode) {
     if (g.aiBusy) return;
-    g.rightTab = 3;
+    g.rightTab = 4;
     g.showRight = true;
 
     std::string code = getRichEditUtf8(g.hEditor);
@@ -1880,12 +1912,127 @@ static void triggerAiRequest(int mode) {
     }
 
     g.aiBusy = true;
+    g.rightTab = 4;
+    g.showRight = true;
     SetWindowTextW(g.hAiOutput, (L"正在请求 " + g.aiConfig.model + L" 分析中，请稍候...").c_str());
     g.statusText = L"AI 正在思考分析...";
     layoutAll();
 
     auto* job = new AiJob{ g.hwnd, g.aiConfig, sysPrompt, up.str() };
     HANDLE th = CreateThread(nullptr, 0, asyncAiThread, job, 0, nullptr);
+    if (th) CloseHandle(th);
+}
+
+// ===================== 原生 GDB 调试器控制与行号跳转 =====================
+static void jumpEditorToLine(int line1Based) {
+    if (!g.hEditor || line1Based <= 0) return;
+    int total = (int)SendMessageW(g.hEditor, EM_GETLINECOUNT, 0, 0);
+    int idx = std::max(0, std::min(total - 1, line1Based - 1));
+    int charPos = (int)SendMessageW(g.hEditor, EM_LINEINDEX, idx, 0);
+    CHARRANGE cr{ charPos, charPos };
+    SendMessageW(g.hEditor, EM_EXSETSEL, 0, (LPARAM)&cr);
+    SendMessageW(g.hEditor, EM_SCROLLCARET, 0, 0);
+    updateCursorStatus();
+}
+
+static void toggleBreakpointAtLine(int line1Based) {
+    if (line1Based <= 0) return;
+    bool added = false;
+    if (g.breakpoints.count(line1Based)) {
+        g.breakpoints.erase(line1Based);
+        added = false;
+    } else {
+        g.breakpoints.insert(line1Based);
+        added = true;
+    }
+    if (g.gdb.isRunning() && g.gdb.isPaused()) {
+        g.gdb.syncBreakpointLive(line1Based, added);
+    }
+    InvalidateRect(g.hwnd, &g.rcGutter, FALSE);
+}
+
+static void addWatchExpression() {
+    if (!g.hDbgWatch) return;
+    std::string expr = wideToUtf8(getWindowTextWStr(g.hDbgWatch));
+    size_t s = expr.find_first_not_of(" \t\r\n");
+    if (s == std::string::npos) return;
+    size_t e = expr.find_last_not_of(" \t\r\n");
+    expr = expr.substr(s, e - s + 1);
+    if (std::find(g.watchExprs.begin(), g.watchExprs.end(), expr) == g.watchExprs.end()) {
+        g.watchExprs.push_back(expr);
+    }
+    SetWindowTextW(g.hDbgWatch, L"");
+    if (g.gdb.isRunning() && g.gdb.isPaused()) {
+        g.gdb.setWatchesAndRefresh(g.watchExprs);
+    } else {
+        std::wostringstream oss;
+        oss << L"【已添加监视（启动调试后实时求值）】\r\n";
+        for (const auto& w : g.watchExprs) oss << L"  • " << utf8ToWide(w) << L"\r\n";
+        SetWindowTextW(g.hDbgVars, oss.str().c_str());
+    }
+}
+
+static void clearWatchExpressions() {
+    g.watchExprs.clear();
+    if (g.gdb.isRunning() && g.gdb.isPaused()) {
+        g.gdb.setWatchesAndRefresh(g.watchExprs);
+    } else {
+        SetWindowTextW(g.hDbgVars, L"已清空自定义监视表达式。");
+    }
+}
+
+static void stopDebugSession() {
+    g.gdb.stop();
+    g.debugCurrentLine = -1;
+    g.debugCrashed = false;
+    g.debugStatus = L"调试已停止 · 按 F5 重新启动";
+    g.statusText = g.debugStatus;
+    layoutAll();
+}
+
+static DWORD WINAPI asyncCompileThread(LPVOID param);
+
+static void triggerStartOrContinueDebug() {
+    if (g.currentFile.empty() || g.busy) return;
+    if (g.gdb.isRunning()) {
+        if (g.gdb.isPaused()) {
+            g.debugStatus = L"正在继续运行...";
+            g.gdb.continueRun();
+            InvalidateRect(g.hwnd, &g.rcRightPanel, FALSE);
+        }
+        return;
+    }
+    if (g.gdbPath.empty()) {
+        g.rightTab = 2;
+        g.showRight = true;
+        g.debugStatus = L"未检测到 gdb.exe，请确保 MinGW bin 目录下包含 gdb.exe";
+        SetWindowTextW(g.hDbgVars, g.debugStatus.c_str());
+        layoutAll();
+        startAnim();
+        return;
+    }
+    // 异步以 Debug (-g -O0 -DLOCAL) 编译并在回调中启动 GDB
+    saveCurrentFile();
+    g.busy = true;
+    g.errorLine = -1;
+    g.rightTab = 2;
+    g.showRight = true;
+    g.debugStatus = L"正在以 Debug (-g -O0 -DLOCAL) 编译并启动 GDB...";
+    g.statusText = g.debugStatus;
+    layoutAll();
+    startAnim();
+
+    auto* job = new AsyncJob{
+        g.hwnd,
+        g.compiler,
+        g.currentFile,
+        g.workspaceDir,
+        3, // 强制使用 Debug (-g -O0 -Wall -Wextra -DLOCAL)
+        3, // mode 3 = 编译后启动 GDB 调试
+        wideToUtf8(getWindowTextWStr(g.hInput)),
+        ""
+    };
+    HANDLE th = CreateThread(nullptr, 0, asyncCompileThread, job, 0, nullptr);
     if (th) CloseHandle(th);
 }
 
@@ -1917,6 +2064,9 @@ static DWORD WINAPI asyncCompileThread(LPVOID param) {
 
 static void triggerAction(int mode) {
     if (g.busy || g.currentFile.empty()) return;
+    if (g.gdb.isRunning()) g.gdb.stop();
+    g.debugCurrentLine = -1;
+    g.errorLine = -1;
     saveCurrentFile();
     g.busy = true;
     g.statusText = (mode == 0) ? L"正在编译 (F9)..." : (mode == 2 ? L"正在编译并启动控制台 (F10)..." : L"正在编译并评测样例 (F11)...");
@@ -1949,12 +2099,12 @@ static void layoutAll() {
     int statusH = S(28);
     if (!g.animPanelsInited) {
         g.animLeftW = g.showLeft ? (float)S(204) : 0.0f;
-        g.animRightW = g.showRight ? (float)S(348) : 0.0f;
+        g.animRightW = g.showRight ? (float)S(368) : 0.0f;
         g.animPanelsInited = true;
     }
     int leftW = (int)std::round(g.animLeftW);
     int rightW = (int)std::round(g.animRightW);
-    int gutterW = S(48);
+    int gutterW = S(56);
 
     g.rcTopBar = { 0, 0, W, topH };
     g.rcStatusBar = { 0, H - statusH, W, H };
@@ -1999,28 +2149,30 @@ static void layoutAll() {
     addRightBtn(BTN_RIGHT, L"▤", S(30), false, g.showRight);
     addRightBtn(BTN_ZEN, g.zenMode ? L"退出禅" : L"禅模式", S(58), false, g.zenMode);
     addRightBtn(BTN_THEME, g.theme->isDark ? L"☀ 浅色" : L"☾ 深色", S(60));
-    addRightBtn(BTN_RUN, g.busy ? L"运行中..." : L"▶ 评测 F11", S(98), true);
-    addRightBtn(BTN_CONSOLE, L"终端 F10", S(68));
-    addRightBtn(BTN_COMPILE, L"编译 F9", S(62));
-    addRightBtn(BTN_PRESET, PRESETS[g.presetIdx].label, S(130));
+    addRightBtn(BTN_RUN, g.busy ? L"运行中..." : L"▶ 评测 F11", S(94), true);
+    addRightBtn(BTN_DEBUG, g.gdb.isRunning() ? L"继续 F5" : L"调试 F5", S(66), false, g.gdb.isRunning());
+    addRightBtn(BTN_CONSOLE, L"终端 F10", S(66));
+    addRightBtn(BTN_COMPILE, L"编译 F9", S(60));
+    addRightBtn(BTN_PRESET, PRESETS[g.presetIdx].label, S(136));
 
     // 右侧栏子控件布局
-    if (rightW >= S(240)) {
+    if (rightW >= S(260)) {
         int px = g.rcRightPanel.left + S(14);
         int pw = rightW - S(28);
         int py = topH + S(12);
 
         int tabH = S(28);
         g.rcRTabTrack = { px, py, px + pw, py + tabH + S(4) };
-        int tw = (pw - S(4)) / 4;
-        g.buttons.push_back({ BTN_RTAB_CASES, { px + S(2), py + S(2), px + S(2) + tw, py + S(2) + tabH }, L"样例", false, g.rightTab == 0 });
-        g.buttons.push_back({ BTN_RTAB_LOG, { px + S(2) + tw, py + S(2), px + S(2) + tw * 2, py + S(2) + tabH }, L"日志", false, g.rightTab == 1 });
-        g.buttons.push_back({ BTN_RTAB_STRESS, { px + S(2) + tw * 2, py + S(2), px + S(2) + tw * 3, py + S(2) + tabH }, L"对拍", false, g.rightTab == 2 });
-        g.buttons.push_back({ BTN_RTAB_AI, { px + S(2) + tw * 3, py + S(2), px + pw - S(2), py + S(2) + tabH }, L"AI助手", false, g.rightTab == 3 });
+        int tw = (pw - S(4)) / 5;
+        g.buttons.push_back({ BTN_RTAB_CASES,  { px + S(2),          py + S(2), px + S(2) + tw,     py + S(2) + tabH }, L"样例", false, g.rightTab == 0 });
+        g.buttons.push_back({ BTN_RTAB_LOG,    { px + S(2) + tw,     py + S(2), px + S(2) + tw * 2, py + S(2) + tabH }, L"日志", false, g.rightTab == 1 });
+        g.buttons.push_back({ BTN_RTAB_DEBUG,  { px + S(2) + tw * 2, py + S(2), px + S(2) + tw * 3, py + S(2) + tabH }, L"调试", false, g.rightTab == 2 });
+        g.buttons.push_back({ BTN_RTAB_STRESS, { px + S(2) + tw * 3, py + S(2), px + S(2) + tw * 4, py + S(2) + tabH }, L"对拍", false, g.rightTab == 3 });
+        g.buttons.push_back({ BTN_RTAB_AI,     { px + S(2) + tw * 4, py + S(2), px + pw - S(2),     py + S(2) + tabH }, L"AI",   false, g.rightTab == 4 });
         py += tabH + S(14);
 
         g.rcVerdict = { px, py, px + pw, py + S(36) };
-        if (g.rightTab != 3) py += S(46);
+        if (g.rightTab != 4) py += S(46);
 
         int availH = (H - statusH - S(14)) - py;
         auto showStressCtrls = [&](bool show) {
@@ -2035,10 +2187,17 @@ static void layoutAll() {
             ShowWindow(g.hAiOutput, cmd);
             ShowWindow(g.hAiPrompt, cmd);
         };
+        auto showDbgCtrls = [&](bool show) {
+            int cmd = show ? SW_SHOW : SW_HIDE;
+            ShowWindow(g.hDbgWatch, cmd);
+            ShowWindow(g.hDbgVars, cmd);
+            ShowWindow(g.hDbgStack, cmd);
+        };
 
         int cardPad = S(5);
         if (g.rightTab == 0) {
             ShowWindow(g.hLog, SW_HIDE);
+            showDbgCtrls(false);
             showStressCtrls(false);
             showAiCtrls(false);
             ShowWindow(g.hInput, SW_SHOW);
@@ -2066,6 +2225,7 @@ static void layoutAll() {
             ShowWindow(g.hInput, SW_HIDE);
             ShowWindow(g.hExpected, SW_HIDE);
             ShowWindow(g.hActual, SW_HIDE);
+            showDbgCtrls(false);
             showStressCtrls(false);
             showAiCtrls(false);
             ShowWindow(g.hLog, SW_SHOW);
@@ -2075,6 +2235,43 @@ static void layoutAll() {
             ShowWindow(g.hExpected, SW_HIDE);
             ShowWindow(g.hActual, SW_HIDE);
             ShowWindow(g.hLog, SW_HIDE);
+            showStressCtrls(false);
+            showAiCtrls(false);
+            showDbgCtrls(true);
+
+            // 调试控制按钮行：开始/继续 | 跳过 F8 | 步入 F7 | 跳出 | 停止
+            int dy = py;
+            int bw5 = (pw - S(20)) / 5;
+            g.buttons.push_back({ BTN_DBG_START, { px,                  dy, px + bw5,             dy + S(28) }, g.gdb.isRunning() ? L"▶ 继续" : L"▶ 调试", true });
+            g.buttons.push_back({ BTN_DBG_NEXT,  { px + (bw5 + S(5)),   dy, px + bw5 * 2 + S(5),  dy + S(28) }, L"跳过 F8", false });
+            g.buttons.push_back({ BTN_DBG_STEP,  { px + (bw5 + S(5))*2, dy, px + bw5 * 3 + S(10), dy + S(28) }, L"步入 F7", false });
+            g.buttons.push_back({ BTN_DBG_OUT,   { px + (bw5 + S(5))*3, dy, px + bw5 * 4 + S(15), dy + S(28) }, L"跳出",    false });
+            g.buttons.push_back({ BTN_DBG_STOP,  { px + (bw5 + S(5))*4, dy, px + pw,              dy + S(28) }, L"■ 停止",  false });
+            dy += S(38);
+
+            // 自定义监视输入行
+            int watchBtnW = S(58);
+            int clrBtnW = S(44);
+            int watchEditW = pw - watchBtnW - clrBtnW - S(12);
+            MoveWindow(g.hDbgWatch, px + cardPad, dy + S(3), watchEditW - cardPad * 2, S(22), TRUE);
+            g.buttons.push_back({ BTN_DBG_ADD_WATCH, { px + watchEditW + S(6), dy, px + watchEditW + S(6) + watchBtnW, dy + S(28) }, L"+ 监视", false });
+            g.buttons.push_back({ BTN_DBG_CLR_WATCH, { px + pw - clrBtnW, dy, px + pw, dy + S(28) }, L"清空", false });
+            dy += S(38);
+
+            int remH = (H - statusH - S(14)) - dy;
+            int lblH = S(20);
+            int gap = S(14);
+            int varsH = std::max(S(80), (remH - lblH * 2 - gap) * 55 / 100);
+            int stackH = std::max(S(70), remH - lblH * 2 - gap - varsH);
+
+            MoveWindow(g.hDbgVars, px + cardPad, dy + lblH + cardPad, pw - cardPad * 2, varsH - cardPad * 2, TRUE);
+            MoveWindow(g.hDbgStack, px + cardPad, dy + lblH + varsH + gap + lblH + cardPad, pw - cardPad * 2, stackH - cardPad * 2, TRUE);
+        } else if (g.rightTab == 3) {
+            ShowWindow(g.hInput, SW_HIDE);
+            ShowWindow(g.hExpected, SW_HIDE);
+            ShowWindow(g.hActual, SW_HIDE);
+            ShowWindow(g.hLog, SW_HIDE);
+            showDbgCtrls(false);
             showAiCtrls(false);
             showStressCtrls(true);
 
@@ -2094,6 +2291,7 @@ static void layoutAll() {
             ShowWindow(g.hExpected, SW_HIDE);
             ShowWindow(g.hActual, SW_HIDE);
             ShowWindow(g.hLog, SW_HIDE);
+            showDbgCtrls(false);
             showStressCtrls(false);
             showAiCtrls(true);
 
@@ -2128,6 +2326,9 @@ static void layoutAll() {
         ShowWindow(g.hStressLog, SW_HIDE);
         ShowWindow(g.hAiOutput, SW_HIDE);
         ShowWindow(g.hAiPrompt, SW_HIDE);
+        ShowWindow(g.hDbgWatch, SW_HIDE);
+        ShowWindow(g.hDbgVars, SW_HIDE);
+        ShowWindow(g.hDbgStack, SW_HIDE);
     }
 
     InvalidateRect(g.hwnd, nullptr, FALSE);
@@ -2194,7 +2395,7 @@ static void paintMainWindow(HWND hwnd) {
         // 3. 顶部当前文件名胶囊显示
         if (!g.currentFile.empty()) {
             std::wstring fn = g.currentFile.filename().wstring() + (g.dirty ? L" ●" : L"");
-            RECT fnRc = { S(334), S(9), W - S(546), S(39) };
+            RECT fnRc = { S(334), S(9), W - S(620), S(39) };
             if (fnRc.right > fnRc.left + S(70)) {
                 SelectObject(memDC, g.hUiBoldFont);
                 RECT measure = { 0, 0, fnRc.right - fnRc.left - S(20), S(30) };
@@ -2208,7 +2409,7 @@ static void paintMainWindow(HWND hwnd) {
         }
 
         // 3.5 右侧分段胶囊轨道 & 滑动高亮胶囊
-        if (g.rcRightPanel.right - g.rcRightPanel.left >= S(240)) {
+        if (g.rcRightPanel.right - g.rcRightPanel.left >= S(260)) {
             fillRoundedRect(gdip, g.rcRTabTrack, (float)S(8), g.theme->track, g.theme->border);
             if (g.animRTabX >= 0.0f && g.animRTabW > 4.0f) {
                 RECT slideRc = { (LONG)g.animRTabX, g.rcRTabTrack.top + S(2), (LONG)(g.animRTabX + g.animRTabW), g.rcRTabTrack.bottom - S(2) };
@@ -2225,9 +2426,10 @@ static void paintMainWindow(HWND hwnd) {
 
         // 4. 绘制所有 Fluent 圆角按钮（带 60fps 悬停渐变插值 + 渐变主按钮）
         for (const auto& b : g.buttons) {
-            bool isSegTab = (b.id == BTN_RTAB_CASES || b.id == BTN_RTAB_LOG || b.id == BTN_RTAB_STRESS || b.id == BTN_RTAB_AI ||
+            bool isSegTab = (b.id == BTN_RTAB_CASES || b.id == BTN_RTAB_LOG || b.id == BTN_RTAB_DEBUG ||
+                             b.id == BTN_RTAB_STRESS || b.id == BTN_RTAB_AI ||
                              b.id == BTN_SAMPLE_1 || b.id == BTN_SAMPLE_2 || b.id == BTN_SAMPLE_3);
-            float ht = ((int)b.id < 32) ? g.btnHoverT[(int)b.id] : 0.0f;
+            float ht = ((int)b.id < 48) ? g.btnHoverT[(int)b.id] : 0.0f;
 
             if (!isSegTab) {
                 if (b.accent) {
@@ -2298,33 +2500,63 @@ static void paintMainWindow(HWND hwnd) {
             }
         }
 
-        // 6. 编辑器左侧行号列（与 RichEdit 实时滚动同步）
+        // 6. 编辑器左侧行号列（支持断点红点 ● + 调试执行行箭头 ▶ + 编译错误红标 ✗）
         if (g.hEditor) {
             int firstLine = (int)SendMessageW(g.hEditor, EM_GETFIRSTVISIBLELINE, 0, 0);
             int totalLines = (int)SendMessageW(g.hEditor, EM_GETLINECOUNT, 0, 0);
             SelectObject(memDC, g.hCodeFont);
             for (int l = firstLine; l < totalLines; ++l) {
+                int lineNum = l + 1;
                 int charIdx = (int)SendMessageW(g.hEditor, EM_LINEINDEX, l, 0);
                 POINTL pt{};
                 SendMessageW(g.hEditor, EM_POSFROMCHAR, (WPARAM)&pt, charIdx);
                 int y = g.rcEditor.top + pt.y;
                 if (y > g.rcGutter.bottom) break;
                 if (y + S(20) < g.rcGutter.top) continue;
-                bool isCurLine = (l + 1 == g.cursorLine);
-                SetTextColor(memDC, isCurLine ? g.theme->text : g.theme->gutterText);
-                RECT lr = { g.rcGutter.left, y, g.rcGutter.right - S(8), y + S(20) };
-                std::wstring num = std::to_wstring(l + 1);
+
+                // 当前调试暂停行浅黄高亮底条
+                if (g.debugCurrentLine == lineNum) {
+                    RECT hl = { g.rcGutter.left + S(2), y, g.rcGutter.right - S(2), y + S(20) };
+                    fillRoundedRect(gdip, hl, (float)S(4), g.debugCrashed ? g.theme->waBg : g.theme->warnBg);
+                } else if (g.errorLine == lineNum) {
+                    RECT hl = { g.rcGutter.left + S(2), y, g.rcGutter.right - S(2), y + S(20) };
+                    fillRoundedRect(gdip, hl, (float)S(4), g.theme->waBg);
+                }
+
+                // 断点红点 ●
+                if (g.breakpoints.count(lineNum)) {
+                    Gdiplus::SolidBrush bpBr(Gdiplus::Color(255, 229, 57, 53));
+                    gdip.FillEllipse(&bpBr, (float)(g.rcGutter.left + S(5)), (float)(y + S(5)), (float)S(9), (float)S(9));
+                }
+                // 调试执行箭头 ▶
+                if (g.debugCurrentLine == lineNum) {
+                    Gdiplus::SolidBrush arrBr(toGdipColor(g.debugCrashed ? g.theme->waFg : RGB(245, 158, 11)));
+                    Gdiplus::PointF pts[3] = {
+                        { (float)(g.rcGutter.left + S(6)),  (float)(y + S(4)) },
+                        { (float)(g.rcGutter.left + S(14)), (float)(y + S(9)) },
+                        { (float)(g.rcGutter.left + S(6)),  (float)(y + S(14)) }
+                    };
+                    gdip.FillPolygon(&arrBr, pts, 3);
+                }
+
+                bool isCurLine = (lineNum == g.cursorLine);
+                SetTextColor(memDC, (g.errorLine == lineNum) ? g.theme->waFg : (isCurLine ? g.theme->text : g.theme->gutterText));
+                RECT lr = { g.rcGutter.left + S(14), y, g.rcGutter.right - S(7), y + S(20) };
+                std::wstring num = std::to_wstring(lineNum);
                 DrawTextW(memDC, num.c_str(), -1, &lr, DT_RIGHT | DT_TOP | DT_SINGLELINE);
             }
         }
 
         // 7. 右侧评测结果卡片与圆角输入框卡片
-        if (g.rcRightPanel.right - g.rcRightPanel.left >= S(240)) {
-            if (g.rightTab != 3) {
+        if (g.rcRightPanel.right - g.rcRightPanel.left >= S(260)) {
+            if (g.rightTab != 4) {
                 COLORREF vBg = g.theme->surface;
                 COLORREF vFg = g.theme->text;
-                std::wstring vText = g.statusText;
-                if (g.verdictStatus == L"AC") {
+                std::wstring vText = (g.rightTab == 2) ? g.debugStatus : g.statusText;
+                if (g.rightTab == 2) {
+                    if (g.debugCrashed) { vBg = g.theme->waBg; vFg = g.theme->waFg; }
+                    else if (g.gdb.isRunning()) { vBg = g.theme->warnBg; vFg = g.theme->warnFg; }
+                } else if (g.verdictStatus == L"AC") {
                     vBg = g.theme->acBg; vFg = g.theme->acFg;
                     vText = L"✓ AC 通过  ·  编译 " + std::to_wstring(g.lastCompileMs) + L"ms / 运行 " + std::to_wstring(g.lastRunMs) + L"ms";
                 } else if (g.verdictStatus == L"WA") {
@@ -2372,6 +2604,10 @@ static void paintMainWindow(HWND hwnd) {
             } else if (g.rightTab == 1) {
                 drawBoxLabel(g.hLog, nullptr);
             } else if (g.rightTab == 2) {
+                drawBoxLabel(g.hDbgWatch, nullptr);
+                drawBoxLabel(g.hDbgVars, L"变量与监视 (如输入 a[0]@5 查看数组)");
+                drawBoxLabel(g.hDbgStack, L"调用栈 & 实时输出 (自动喂入当前样例)");
+            } else if (g.rightTab == 3) {
                 drawBoxLabel(g.hStressStd, L"正解程序 (std)");
                 drawBoxLabel(g.hStressBrute, L"暴力程序 (brute)");
                 drawBoxLabel(g.hStressGen, L"数据生成器 (gen)");
@@ -2516,6 +2752,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ShowWindow(g.hAiPrompt, SW_HIDE);
             SetWindowTextW(g.hAiOutput, L"欢迎使用 OIDE 原生 AI 教练！\r\n\r\n1. 首次使用请点击上方「⚙ API」填入你的 DeepSeek（或任意 OpenAI 兼容）API Key。\r\n2. 点「🔍 查错」：自动分析当前代码 + 编译报错 + 样例 WA 原因。\r\n3. 在下方粘贴题目描述后点「💡 思路」：AI 教练带你逐步理清算法与复杂度。");
 
+            g.hDbgWatch = makeSingleEdit(IDC_DBG_WATCH, L"");
+            g.hDbgVars = makeEdit(IDC_DBG_VARS, true);
+            g.hDbgStack = makeEdit(IDC_DBG_STACK, true);
+            ShowWindow(g.hDbgWatch, SW_HIDE);
+            ShowWindow(g.hDbgVars, SW_HIDE);
+            ShowWindow(g.hDbgStack, SW_HIDE);
+            SetWindowTextW(g.hDbgVars, L"调试使用指南：\r\n1. 点击代码左侧行号列（或按 F2）即可添加/取消红色断点 ●。\r\n2. 按 F5 启动调试：自动用 -g -O0 -DLOCAL 编译，并自动喂入当前样例作为输入！\r\n3. 暂停后可按 F8 单步跳过、F7 步入函数、Shift+F8 跳出、F5 继续。\r\n4. 上方输入框可监视任意 C++ 表达式或数组切片（如 a[1]@5）。");
+            SetWindowTextW(g.hDbgStack, L"等待启动调试...");
+
             recreateResources();
             layoutAll();
 
@@ -2528,6 +2773,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             std::error_code ec;
             fs::create_directories(g.workspaceDir, ec);
             g.compiler = detectMinGW(g.exeDir);
+            g.gdbPath = detectGdb(g.exeDir, g.compiler);
 
             refreshFileList();
             if (g.fileList.empty()) {
@@ -2632,7 +2878,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 g.hoverFileIdx = nextFile;
                 startAnim();
             }
-            SetCursor(LoadCursorW(nullptr, (nextBtn != BTN_NONE || nextFile != -1) ? IDC_HAND : IDC_ARROW));
+            bool onGutter = PtInRect(&g.rcGutter, pt);
+            SetCursor(LoadCursorW(nullptr, (nextBtn != BTN_NONE || nextFile != -1 || onGutter) ? IDC_HAND : IDC_ARROW));
             return 0;
         }
 
@@ -2653,6 +2900,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             break;
                         case BTN_COMPILE: triggerAction(0); startAnim(); break;
                         case BTN_CONSOLE: triggerAction(2); startAnim(); break;
+                        case BTN_DEBUG: triggerStartOrContinueDebug(); break;
                         case BTN_RUN: triggerAction(1); startAnim(); break;
                         case BTN_THEME:
                             g.theme = g.theme->isDark ? &THEME_LIGHT : &THEME_DARK;
@@ -2676,15 +2924,41 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             layoutAll();
                             startAnim();
                             break;
-                        case BTN_RTAB_STRESS:
+                        case BTN_RTAB_DEBUG:
                             g.rightTab = 2;
                             layoutAll();
                             startAnim();
                             break;
-                        case BTN_RTAB_AI:
+                        case BTN_RTAB_STRESS:
                             g.rightTab = 3;
                             layoutAll();
                             startAnim();
+                            break;
+                        case BTN_RTAB_AI:
+                            g.rightTab = 4;
+                            layoutAll();
+                            startAnim();
+                            break;
+                        case BTN_DBG_START:
+                            triggerStartOrContinueDebug();
+                            break;
+                        case BTN_DBG_NEXT:
+                            g.gdb.stepOver();
+                            break;
+                        case BTN_DBG_STEP:
+                            g.gdb.stepInto();
+                            break;
+                        case BTN_DBG_OUT:
+                            g.gdb.stepOut();
+                            break;
+                        case BTN_DBG_STOP:
+                            stopDebugSession();
+                            break;
+                        case BTN_DBG_ADD_WATCH:
+                            addWatchExpression();
+                            break;
+                        case BTN_DBG_CLR_WATCH:
+                            clearWatchExpressions();
                             break;
                         case BTN_STRESS_TOGGLE:
                             toggleStressTest();
@@ -2732,6 +3006,23 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     openFile(g.fileList[idx]);
                     startAnim();
                 }
+            } else if (PtInRect(&g.rcGutter, pt) && g.hEditor) {
+                // 点击行号槽切换断点
+                int firstLine = (int)SendMessageW(g.hEditor, EM_GETFIRSTVISIBLELINE, 0, 0);
+                int totalLines = (int)SendMessageW(g.hEditor, EM_GETLINECOUNT, 0, 0);
+                int clickedLine = -1;
+                for (int l = firstLine; l < totalLines; ++l) {
+                    int charIdx = (int)SendMessageW(g.hEditor, EM_LINEINDEX, l, 0);
+                    POINTL lp{};
+                    SendMessageW(g.hEditor, EM_POSFROMCHAR, (WPARAM)&lp, charIdx);
+                    int ly = g.rcEditor.top + lp.y;
+                    if (pt.y >= ly && pt.y < ly + S(24)) {
+                        clickedLine = l + 1;
+                        break;
+                    }
+                    if (ly > pt.y) break;
+                }
+                if (clickedLine > 0) toggleBreakpointAtLine(clickedLine);
             }
             return 0;
         }
@@ -2790,14 +3081,39 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             startAnim();
 
             SetWindowTextW(g.hLog, v->compileLog.c_str());
-            if (mode == 1 && v->compiled) {
+            if (mode == 3) {
+                if (v->compiled) {
+                    g.rightTab = 2;
+                    g.showRight = true;
+                    g.debugStatus = L"GDB 已启动，正在运行至断点...";
+                    bool ok = g.gdb.start(
+                        hwnd, g.gdbPath, v->exePath, g.currentFile, g.workspaceDir,
+                        g.breakpoints, wideToUtf8(getWindowTextWStr(g.hInput)), g.watchExprs
+                    );
+                    if (!ok) {
+                        g.debugStatus = L"启动 gdb.exe 失败";
+                        SetWindowTextW(g.hDbgVars, g.debugStatus.c_str());
+                    }
+                } else {
+                    g.errorLine = v->firstErrorLine;
+                    if (v->firstErrorLine > 0) jumpEditorToLine(v->firstErrorLine);
+                    g.rightTab = 1;
+                    g.showRight = true;
+                    g.debugStatus = L"Debug 编译失败，请先修复编译错误";
+                    g.statusText = g.debugStatus;
+                }
+            } else if (mode == 1 && v->compiled) {
                 SetWindowTextW(g.hActual, v->actual.c_str());
                 g.rightTab = 0;
                 g.statusText = L"评测完成：" + v->status;
             } else if (!v->compiled) {
+                g.errorLine = v->firstErrorLine;
+                if (v->firstErrorLine > 0) jumpEditorToLine(v->firstErrorLine);
                 g.rightTab = 1;
                 g.showRight = true;
-                g.statusText = L"编译失败，请查看右侧编译日志";
+                g.statusText = (v->firstErrorLine > 0)
+                    ? (L"编译失败 · 第 " + std::to_wstring(v->firstErrorLine) + L" 行")
+                    : L"编译失败，请查看右侧编译日志";
             } else if (mode == 0) {
                 g.statusText = L"编译成功 (" + std::to_wstring(v->compileMs) + L" ms)";
             } else if (mode == 2) {
@@ -2805,6 +3121,22 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             }
             delete v;
             layoutAll();
+            return 0;
+        }
+
+        case WM_APP_DEBUG_UPDATE: {
+            auto* snap = (DebugSnapshot*)lParam;
+            g.debugCurrentLine = snap->currentLine;
+            g.debugCrashed = snap->crashed;
+            g.debugStatus = snap->statusMsg;
+            g.statusText = snap->statusMsg;
+            if (!snap->varsText.empty()) SetWindowTextW(g.hDbgVars, snap->varsText.c_str());
+            if (!snap->stackAndOutText.empty()) SetWindowTextW(g.hDbgStack, snap->stackAndOutText.c_str());
+            if (snap->currentLine > 0) jumpEditorToLine(snap->currentLine);
+            g.verdictPulse = 1.0f;
+            delete snap;
+            layoutAll();
+            startAnim();
             return 0;
         }
 
@@ -2852,6 +3184,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
 
         case WM_CLOSE:
+            if (g.gdb.isRunning()) g.gdb.stop();
             if (g.dirty) saveCurrentFile();
             DestroyWindow(hwnd);
             return 0;
@@ -2912,7 +3245,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         if (msg.message == WM_KEYDOWN) {
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (msg.wParam == VK_F2 && GetFocus() == g.hEditor) { toggleBreakpointAtLine(g.cursorLine); continue; }
             if (msg.wParam == VK_F3 && !g.lastFindText.empty()) { findNextInEditor(g.lastFindText); continue; }
+            if (msg.wParam == VK_F5) { if (shift) stopDebugSession(); else triggerStartOrContinueDebug(); continue; }
+            if (msg.wParam == VK_F7 && g.gdb.isRunning()) { g.gdb.stepInto(); continue; }
+            if (msg.wParam == VK_F8 && g.gdb.isRunning()) { if (shift) g.gdb.stepOut(); else g.gdb.stepOver(); continue; }
+            if (msg.wParam == VK_RETURN && GetFocus() == g.hDbgWatch) { addWatchExpression(); continue; }
             if (msg.wParam == VK_F9) { triggerAction(0); startAnim(); continue; }
             if (msg.wParam == VK_F10) { triggerAction(2); startAnim(); continue; }
             if (msg.wParam == VK_F11) { triggerAction(1); startAnim(); continue; }
